@@ -1,10 +1,8 @@
 import asyncio
 import contextvars
 import functools
-import multiprocessing as mp
 import threading
-import time
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import aclosing
 from typing import Any, cast
@@ -57,6 +55,23 @@ async def settle(turns: int = 20) -> None:
     """
     for _ in range(turns):
         await asyncio.sleep(0)
+
+
+def completion_order(order: list[int]) -> Callable[[int], Awaitable[None]]:
+    """Return an async gate that releases items in `order` without timed sleeps.
+
+    Each item waits for the previous item in `order` to reach the gate, then
+    releases the next one. All items in `order` must be able to run at once.
+    """
+    ready = {item: asyncio.Event() for item in order}
+    prev = {order[i]: ready[order[i - 1]] for i in range(1, len(order))}
+
+    async def wait_turn(item: int) -> None:
+        if item in prev:
+            await prev[item].wait()
+        ready[item].set()
+
+    return wait_turn
 
 
 class TestPipelineApi:
@@ -187,8 +202,10 @@ class TestConcurrency:
 
     @pytest.mark.asyncio
     async def test_map_emits_completion_order(self) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def slow_inverse(x: int) -> int:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             return x
 
         result: list[int] = (
@@ -199,8 +216,10 @@ class TestConcurrency:
 
     @pytest.mark.asyncio
     async def test_flat_map_emits_completion_order(self) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def expand(x: int) -> list[int]:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             return [x]
 
         result: list[int] = (
@@ -211,8 +230,10 @@ class TestConcurrency:
 
     @pytest.mark.asyncio
     async def test_filter_emits_completion_order(self) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def slow_keep(x: int) -> bool:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             return True
 
         result: list[int] = (
@@ -238,8 +259,10 @@ class TestConcurrency:
     async def test_flat_map_supports_concurrent_async_generator_expansions(
         self,
     ) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def expand(x: int) -> AsyncIterator[int]:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             yield x
             yield x * 10
 
@@ -249,8 +272,10 @@ class TestConcurrency:
 
     @pytest.mark.asyncio
     async def test_chained_concurrent_stages_complete(self) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def first(x: int) -> int:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             return x + 1
 
         async def second(x: int) -> int:
@@ -300,7 +325,7 @@ class TestConcurrency:
             await anext(stream)
             # The consumer holds one value and stops reading. Expansions must
             # pause at the buffer limit, not drain their whole output.
-            await asyncio.sleep(0.05)
+            await settle(60)
 
             assert produced <= 48, f"ran {produced} values ahead of a stalled consumer"
         finally:
@@ -363,7 +388,7 @@ class TestConcurrency:
             )
             try:
                 await anext(stream)
-                await asyncio.sleep(0.02)
+                await settle(60)
                 return counter[0]
             finally:
                 await cast(Any, stream).aclose()
@@ -516,8 +541,10 @@ class TestOrderedMap:
 
     @pytest.mark.asyncio
     async def test_map_emits_input_order(self) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def slow_inverse(x: int) -> int:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             return x
 
         result: list[int] = (
@@ -530,23 +557,27 @@ class TestOrderedMap:
 
     @pytest.mark.asyncio
     async def test_ordered_matches_the_sequential_run(self) -> None:
-        # Delays chosen so completion order is neither input order nor its reverse.
-        delays = [0.03, 0.0, 0.02, 0.01, 0.0, 0.04, 0.01]
+        # Order chosen so completion order is neither input order nor its reverse.
+        items = [0, 1, 2, 3]
+        order = [1, 3, 2, 0]
 
-        async def work(x: int) -> int:
-            await asyncio.sleep(delays[x])
-            return x * 10
+        def make_work() -> Callable[[int], Awaitable[int]]:
+            gate = completion_order(order)
 
-        sequential = await pipe(range(len(delays))).map(work, concurrency=1).collect()
+            async def work(x: int) -> int:
+                await gate(x)
+                return x * 10
+
+            return work
+
+        sequential = await pipe(items).map(lambda x: x * 10, concurrency=1).collect()
         ordered = (
-            await pipe(range(len(delays)))
-            .map(work, concurrency=4, ordered=True)
-            .collect()
+            await pipe(items).map(make_work(), concurrency=4, ordered=True).collect()
         )
-        unordered = await pipe(range(len(delays))).map(work, concurrency=4).collect()
+        unordered = await pipe(items).map(make_work(), concurrency=4).collect()
 
         assert ordered == sequential
-        assert unordered != sequential, "the delays no longer reorder anything"
+        assert unordered != sequential, "the gate no longer reorders anything"
 
     @pytest.mark.asyncio
     async def test_ordered_at_concurrency_one_stays_sequential(self) -> None:
@@ -570,9 +601,14 @@ class TestOrderedMap:
 
     @pytest.mark.asyncio
     async def test_failure_surfaces_at_its_input_position(self) -> None:
+        item2_done = asyncio.Event()
+
         async def work(x: int) -> int:
+            if x == 2:
+                item2_done.set()
+                return x
             if x == 1:
-                await asyncio.sleep(0.02)
+                await item2_done.wait()
                 raise RuntimeError("boom")
             return x
 
@@ -586,13 +622,21 @@ class TestOrderedMap:
 
     @pytest.mark.asyncio
     async def test_source_failure_surfaces_after_every_started_item(self) -> None:
+        source_failed = asyncio.Event()
+        item1_done = asyncio.Event()
+
         async def source() -> AsyncIterator[int]:
             yield 0
             yield 1
+            source_failed.set()
             raise RuntimeError("source boom")
 
         async def work(x: int) -> int:
-            await asyncio.sleep((2 - x) * 0.02)
+            await source_failed.wait()
+            if x == 0:
+                await item1_done.wait()
+            else:
+                item1_done.set()
             return x
 
         got: list[int] = []
@@ -608,15 +652,21 @@ class TestOrderedMap:
     async def test_an_item_failure_outranks_a_held_source_failure(self) -> None:
         # A sequential run would stop at item 1 without reaching the source error.
         # Ordered mode must likewise report the item failure, not the held error.
+        source_failed = asyncio.Event()
+        item1_failed = asyncio.Event()
+
         async def source() -> AsyncIterator[int]:
             yield 0
             yield 1
+            source_failed.set()
             raise RuntimeError("source boom")
 
         async def work(x: int) -> int:
             if x == 1:
+                await source_failed.wait()
+                item1_failed.set()
                 raise ValueError("item boom")
-            await asyncio.sleep(0.02)
+            await item1_failed.wait()
             return x
 
         got: list[int] = []
@@ -660,15 +710,20 @@ class TestOrderedMap:
 
     @pytest.mark.asyncio
     async def test_ordered_threads_through_op_and_flow(self) -> None:
-        async def slow_inverse(x: int) -> int:
-            await asyncio.sleep((3 - x) * 0.01)
-            return x
+        def make_work() -> Callable[[int], Awaitable[int]]:
+            gate = completion_order([3, 2, 1])
+
+            async def slow_inverse(x: int) -> int:
+                await gate(x)
+                return x
+
+            return slow_inverse
 
         via_op = await (
-            pipe([1, 2, 3]) | op.map(slow_inverse, concurrency=3, ordered=True)
+            pipe([1, 2, 3]) | op.map(make_work(), concurrency=3, ordered=True)
         ).collect()
         via_flow = await (
-            pipe([1, 2, 3]) | Flow[int]().map(slow_inverse, concurrency=3, ordered=True)
+            pipe([1, 2, 3]) | Flow[int]().map(make_work(), concurrency=3, ordered=True)
         ).collect()
 
         assert via_op == [1, 2, 3]
@@ -680,8 +735,10 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_output_is_grouped_by_input_item(self) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def expand(x: int) -> list[int]:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             return [x, x * 10]
 
         result = (
@@ -694,26 +751,30 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_ordered_matches_the_sequential_run(self) -> None:
-        delays = [0.03, 0.0, 0.02, 0.01, 0.0]
+        items = [0, 1, 2, 3]
+        order = [1, 3, 2, 0]
 
-        async def expand(x: int) -> list[int]:
-            await asyncio.sleep(delays[x])
-            return [x, -x]
+        def make_expand() -> Callable[[int], Awaitable[list[int]]]:
+            gate = completion_order(order)
+
+            async def expand(x: int) -> list[int]:
+                await gate(x)
+                return [x, -x]
+
+            return expand
 
         sequential = (
-            await pipe(range(len(delays))).flat_map(expand, concurrency=1).collect()
+            await pipe(items).flat_map(lambda x: [x, -x], concurrency=1).collect()
         )
         ordered = (
-            await pipe(range(len(delays)))
-            .flat_map(expand, concurrency=4, ordered=True)
+            await pipe(items)
+            .flat_map(make_expand(), concurrency=4, ordered=True)
             .collect()
         )
-        unordered = (
-            await pipe(range(len(delays))).flat_map(expand, concurrency=4).collect()
-        )
+        unordered = await pipe(items).flat_map(make_expand(), concurrency=4).collect()
 
         assert ordered == sequential
-        assert unordered != sequential, "the delays no longer reorder anything"
+        assert unordered != sequential, "the gate no longer reorders anything"
 
     @pytest.mark.asyncio
     async def test_out_of_turn_expansion_cannot_stall_the_stage(self) -> None:
@@ -768,9 +829,14 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_expansion_failure_surfaces_at_its_input_position(self) -> None:
+        item2_done = asyncio.Event()
+
         async def expand(x: int) -> list[int]:
+            if x == 2:
+                item2_done.set()
+                return [x * 10]
             if x == 1:
-                await asyncio.sleep(0.02)
+                await item2_done.wait()
                 raise RuntimeError("boom")
             return [x * 10]
 
@@ -803,13 +869,21 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_source_failure_surfaces_after_every_started_expansion(self) -> None:
+        source_failed = asyncio.Event()
+        item2_done = asyncio.Event()
+
         async def source() -> AsyncIterator[int]:
             yield 1
             yield 2
+            source_failed.set()
             raise RuntimeError("source boom")
 
         async def expand(x: int) -> list[int]:
-            await asyncio.sleep((2 - x) * 0.02)
+            await source_failed.wait()
+            if x == 1:
+                await item2_done.wait()
+            else:
+                item2_done.set()
             return [x, x * 10]
 
         got: list[int] = []
@@ -827,15 +901,21 @@ class TestOrderedFlatMap:
     async def test_an_expansion_failure_outranks_a_held_source_failure(self) -> None:
         # As with map, a sequential run would hit the expansion error first,
         # without reaching the source error.
+        source_failed = asyncio.Event()
+        item1_failed = asyncio.Event()
+
         async def source() -> AsyncIterator[int]:
             yield 0
             yield 1
+            source_failed.set()
             raise RuntimeError("source boom")
 
         async def expand(x: int) -> list[int]:
             if x == 1:
+                await source_failed.wait()
+                item1_failed.set()
                 raise ValueError("expansion boom")
-            await asyncio.sleep(0.02)
+            await item1_failed.wait()
             return [x]
 
         got: list[int] = []
@@ -849,8 +929,10 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_filter_keeps_input_order(self) -> None:
+        gate = completion_order([3, 2, 1])
+
         async def slow_keep(x: int) -> bool:
-            await asyncio.sleep((3 - x) * 0.01)
+            await gate(x)
             return x != 2
 
         result = (
@@ -863,15 +945,21 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_ordered_threads_through_op_and_flow(self) -> None:
-        async def expand(x: int) -> list[int]:
-            await asyncio.sleep((3 - x) * 0.01)
-            return [x]
+        def make_expand() -> Callable[[int], Awaitable[list[int]]]:
+            gate = completion_order([3, 2, 1])
+
+            async def expand(x: int) -> list[int]:
+                await gate(x)
+                return [x]
+
+            return expand
 
         via_op = await (
-            pipe([1, 2, 3]) | op.flat_map(expand, concurrency=3, ordered=True)
+            pipe([1, 2, 3]) | op.flat_map(make_expand(), concurrency=3, ordered=True)
         ).collect()
         via_flow = await (
-            pipe([1, 2, 3]) | Flow[int]().flat_map(expand, concurrency=3, ordered=True)
+            pipe([1, 2, 3])
+            | Flow[int]().flat_map(make_expand(), concurrency=3, ordered=True)
         ).collect()
         filtered = await (
             pipe([1, 2, 3]) | op.filter(lambda x: True, concurrency=3, ordered=True)
@@ -989,7 +1077,6 @@ class TestInThread:
         def record_thread(x: int) -> int:
             with lock:
                 thread_names.add(threading.current_thread().name)
-            time.sleep(0.01)
             return x
 
         with ThreadPoolExecutor(
@@ -1033,8 +1120,7 @@ class TestInThread:
 class TestInProcess:
     @pytest.mark.asyncio
     async def test_in_process_supports_blocking_map(self) -> None:
-        ctx = mp.get_context("fork")
-        with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+        with ProcessPoolExecutor(max_workers=2) as pool:
             result = (
                 await pipe([1, 2, 3])
                 .map(in_process(process_double, executor=pool), concurrency=3)
@@ -1045,8 +1131,7 @@ class TestInProcess:
 
     @pytest.mark.asyncio
     async def test_in_process_supports_filter_and_flat_map(self) -> None:
-        ctx = mp.get_context("fork")
-        with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+        with ProcessPoolExecutor(max_workers=2) as pool:
             filtered = (
                 await pipe([1, 2, 3, 4])
                 .filter(in_process(process_is_even, executor=pool), concurrency=2)
@@ -1062,8 +1147,7 @@ class TestInProcess:
         assert sorted(expanded) == [1, 2, 10, 20]
 
     def test_in_process_preserves_function_metadata(self) -> None:
-        ctx = mp.get_context("fork")
-        with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+        with ProcessPoolExecutor(max_workers=1) as pool:
             wrapped = in_process(to_str, executor=pool)
 
         assert wrapped.__name__ == "to_str"
