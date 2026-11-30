@@ -12,7 +12,16 @@ from typing import Any, cast
 import pytest
 
 import flowlet.functional as F
-from flowlet import Flow, Pipeline, in_process, in_thread, op, pipe, thread_local
+from flowlet import (
+    Flow,
+    Pipeline,
+    ThreadLocalResource,
+    in_process,
+    in_thread,
+    op,
+    pipe,
+    thread_local,
+)
 
 
 async def double(x: int) -> int:
@@ -1757,6 +1766,24 @@ class TestThreadLocal:
             thread_local(async_gen)
         with pytest.raises(TypeError, match="synchronous"):
             thread_local(coroutine_factory)
+
+    def test_partial_generator_factory_yields_and_closes(self) -> None:
+        closed: list[str] = []
+
+        def make_client(region: str) -> Generator[str]:
+            try:
+                yield f"client-{region}"
+            finally:
+                closed.append(region)
+
+        resource: ThreadLocalResource[str] = thread_local(
+            functools.partial(make_client, "us-east-1")
+        )
+        assert isinstance(resource, ThreadLocalResource)
+        assert resource() == "client-us-east-1"
+        assert resource() == "client-us-east-1"
+        resource.close()
+        assert closed == ["us-east-1"]
 
     def test_multiple_locals_do_not_interfere(self) -> None:
         @thread_local
