@@ -6,6 +6,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Iterable,
     Iterator,
 )
@@ -547,43 +548,15 @@ async def _map[T, U](
         else:
             results.put_nowait(_Value(value, seq))
 
-    async def feed() -> None:
-        started = 0
-        failure: BaseException | None = None
-        try:
-            async with _OwnedSource(source, failures) as items:
-                while True:
-                    await slots.acquire()
-                    try:
-                        item = await anext(items)
-                    except StopAsyncIteration:
-                        return
-                    # Start eagerly: work that finishes without suspending
-                    # publishes in this turn, saving an event-loop turn per item.
-                    task = asyncio.create_task(run(started, item), eager_start=True)
-                    workers.add(task)
-                    task.add_done_callback(workers.discard)
-                    started += 1
-        except BaseException as exc:
-            # Report it even when cancelled: a source that raises CancelledError
-            # must surface, not pass for a short stream. If the cancellation is
-            # this driver tearing the feeder down, nobody reads the message.
-            failure = exc
-            if isinstance(exc, asyncio.CancelledError) or _is_cancelling():
-                raise
-        finally:
-            # A final count lets the driver detect completion without racing
-            # against done callbacks that change the worker set.
-            results.put_nowait(_Fed(started, failure))
-
     started_total: int | None = None
     yielded = 0
     ordering = (
         _Ordered[_Value[U] | _Error]() if ordered else _Unordered[_Value[U] | _Error]()
     )
     source_failure: BaseException | None = None
+    feeder = asyncio.create_task(_feed(source, slots, results, workers, failures, run))
 
-    async with _Stage(asyncio.create_task(feed()), workers, failures):
+    async with _Stage(feeder, workers, failures):
         while started_total is None or yielded < started_total:
             match await results.get():
                 case _Error(error) if _bypasses_ordering(error):
@@ -643,40 +616,12 @@ async def _flat_map[T, U](
     expansions: set[asyncio.Task[None]] = set()
     capacities: dict[int, asyncio.Semaphore] = {}
 
-    async def feed() -> None:
-        started = 0
-        failure: BaseException | None = None
-        try:
-            async with _OwnedSource(source, source_failures) as items:
-                while True:
-                    await slots.acquire()
-                    try:
-                        item = await anext(items)
-                    except StopAsyncIteration:
-                        return
-                    capacity = shared_capacity
-                    if ordered:
-                        capacity = asyncio.Semaphore(buffer)
-                        capacities[started] = capacity
-                    # Start eagerly, as in `_map`'s feeder.
-                    task = asyncio.create_task(
-                        _emit_expansion(
-                            fn, item, started, queue, capacity, expansion_failures
-                        ),
-                        eager_start=True,
-                    )
-                    expansions.add(task)
-                    task.add_done_callback(expansions.discard)
-                    started += 1
-        except BaseException as exc:
-            # Report it even when cancelled; see `_map`'s feeder.
-            failure = exc
-            if isinstance(exc, asyncio.CancelledError) or _is_cancelling():
-                raise
-        finally:
-            # A final count lets the driver count `_Done` messages instead of
-            # inspecting a task set that done callbacks keep changing.
-            queue.put_nowait(_Fed(started, failure))
+    def start(seq: int, item: T) -> Coroutine[Any, Any, None]:
+        capacity = shared_capacity
+        if ordered:
+            capacity = asyncio.Semaphore(buffer)
+            capacities[seq] = capacity
+        return _emit_expansion(fn, item, seq, queue, capacity, expansion_failures)
 
     started_total: int | None = None
     finished = 0
@@ -686,10 +631,11 @@ async def _flat_map[T, U](
         else _Unordered[_Value[U] | _Error | _Done]()
     )
     source_failure: BaseException | None = None
+    feeder = asyncio.create_task(
+        _feed(source, slots, queue, expansions, source_failures, start)
+    )
 
-    async with _Stage(
-        asyncio.create_task(feed()), expansions, source_failures, expansion_failures
-    ):
+    async with _Stage(feeder, expansions, source_failures, expansion_failures):
         while started_total is None or finished < started_total:
             deliverable: Iterable[_Value[U] | _Error | _Done] = ()
             match await queue.get():
@@ -738,6 +684,46 @@ async def _flat_map[T, U](
 
         if source_failure is not None:
             raise source_failure
+
+
+async def _feed[T](
+    source: Source[T],
+    slots: asyncio.Semaphore,
+    queue: asyncio.Queue[Any],
+    tasks: set[asyncio.Task[None]],
+    failures: _Failures[Any],
+    start: Callable[[int, T], Coroutine[Any, Any, None]],
+) -> None:
+    """Pull items from `source` under `slots` and start one task per item.
+
+    Always publishes a final `_Fed` with the started count so the driver can
+    detect completion without racing against done callbacks on `tasks`.
+    """
+    started = 0
+    failure: BaseException | None = None
+    try:
+        async with _OwnedSource(source, failures) as items:
+            while True:
+                await slots.acquire()
+                try:
+                    item = await anext(items)
+                except StopAsyncIteration:
+                    return
+                # Start eagerly: work that finishes without suspending
+                # publishes in this turn, saving an event-loop turn per item.
+                task = asyncio.create_task(start(started, item), eager_start=True)
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+                started += 1
+    except BaseException as exc:
+        # Report it even when cancelled: a source that raises CancelledError
+        # must surface, not pass for a short stream. If the cancellation is
+        # this driver tearing the feeder down, nobody reads the message.
+        failure = exc
+        if isinstance(exc, asyncio.CancelledError) or _is_cancelling():
+            raise
+    finally:
+        queue.put_nowait(_Fed(started, failure))
 
 
 async def _emit_expansion[T, U](
