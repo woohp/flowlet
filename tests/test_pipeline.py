@@ -560,25 +560,20 @@ class TestOrderedMap:
         items = [0, 1, 2, 3]
         order = [1, 3, 2, 0]
 
-        async def work(gate: Callable[[int], Awaitable[None]], x: int) -> int:
-            await gate(x)
-            return x * 10
+        def make_work() -> Callable[[int], Awaitable[int]]:
+            gate = completion_order(order)
+
+            async def work(x: int) -> int:
+                await gate(x)
+                return x * 10
+
+            return work
 
         sequential = await pipe(items).map(lambda x: x * 10, concurrency=1).collect()
         ordered = (
-            await pipe(items)
-            .map(
-                functools.partial(work, completion_order(order)),
-                concurrency=4,
-                ordered=True,
-            )
-            .collect()
+            await pipe(items).map(make_work(), concurrency=4, ordered=True).collect()
         )
-        unordered = (
-            await pipe(items)
-            .map(functools.partial(work, completion_order(order)), concurrency=4)
-            .collect()
-        )
+        unordered = await pipe(items).map(make_work(), concurrency=4).collect()
 
         assert ordered == sequential
         assert unordered != sequential, "the gate no longer reorders anything"
@@ -714,25 +709,20 @@ class TestOrderedMap:
 
     @pytest.mark.asyncio
     async def test_ordered_threads_through_op_and_flow(self) -> None:
-        async def slow_inverse(gate: Callable[[int], Awaitable[None]], x: int) -> int:
-            await gate(x)
-            return x
+        def make_work() -> Callable[[int], Awaitable[int]]:
+            gate = completion_order([3, 2, 1])
+
+            async def slow_inverse(x: int) -> int:
+                await gate(x)
+                return x
+
+            return slow_inverse
 
         via_op = await (
-            pipe([1, 2, 3])
-            | op.map(
-                functools.partial(slow_inverse, completion_order([3, 2, 1])),
-                concurrency=3,
-                ordered=True,
-            )
+            pipe([1, 2, 3]) | op.map(make_work(), concurrency=3, ordered=True)
         ).collect()
         via_flow = await (
-            pipe([1, 2, 3])
-            | Flow[int]().map(
-                functools.partial(slow_inverse, completion_order([3, 2, 1])),
-                concurrency=3,
-                ordered=True,
-            )
+            pipe([1, 2, 3]) | Flow[int]().map(make_work(), concurrency=3, ordered=True)
         ).collect()
 
         assert via_op == [1, 2, 3]
@@ -763,27 +753,24 @@ class TestOrderedFlatMap:
         items = [0, 1, 2, 3]
         order = [1, 3, 2, 0]
 
-        async def expand(gate: Callable[[int], Awaitable[None]], x: int) -> list[int]:
-            await gate(x)
-            return [x, -x]
+        def make_expand() -> Callable[[int], Awaitable[list[int]]]:
+            gate = completion_order(order)
+
+            async def expand(x: int) -> list[int]:
+                await gate(x)
+                return [x, -x]
+
+            return expand
 
         sequential = (
             await pipe(items).flat_map(lambda x: [x, -x], concurrency=1).collect()
         )
         ordered = (
             await pipe(items)
-            .flat_map(
-                functools.partial(expand, completion_order(order)),
-                concurrency=4,
-                ordered=True,
-            )
+            .flat_map(make_expand(), concurrency=4, ordered=True)
             .collect()
         )
-        unordered = (
-            await pipe(items)
-            .flat_map(functools.partial(expand, completion_order(order)), concurrency=4)
-            .collect()
-        )
+        unordered = await pipe(items).flat_map(make_expand(), concurrency=4).collect()
 
         assert ordered == sequential
         assert unordered != sequential, "the gate no longer reorders anything"
@@ -957,25 +944,21 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_ordered_threads_through_op_and_flow(self) -> None:
-        async def expand(gate: Callable[[int], Awaitable[None]], x: int) -> list[int]:
-            await gate(x)
-            return [x]
+        def make_expand() -> Callable[[int], Awaitable[list[int]]]:
+            gate = completion_order([3, 2, 1])
+
+            async def expand(x: int) -> list[int]:
+                await gate(x)
+                return [x]
+
+            return expand
 
         via_op = await (
-            pipe([1, 2, 3])
-            | op.flat_map(
-                functools.partial(expand, completion_order([3, 2, 1])),
-                concurrency=3,
-                ordered=True,
-            )
+            pipe([1, 2, 3]) | op.flat_map(make_expand(), concurrency=3, ordered=True)
         ).collect()
         via_flow = await (
             pipe([1, 2, 3])
-            | Flow[int]().flat_map(
-                functools.partial(expand, completion_order([3, 2, 1])),
-                concurrency=3,
-                ordered=True,
-            )
+            | Flow[int]().flat_map(make_expand(), concurrency=3, ordered=True)
         ).collect()
         filtered = await (
             pipe([1, 2, 3]) | op.filter(lambda x: True, concurrency=3, ordered=True)

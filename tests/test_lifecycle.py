@@ -11,6 +11,8 @@ The spec checks:
   * which exception the consumer sees,
   * exactly one close attempt,
   * that cleanup never masks the original error,
+  * that external cancellation during `aclose()` propagates and is never recorded
+    as a cleanup failure,
   * that nothing hangs.
 
 It leaves `__context__` unspecified: chaining, recording, or dropping a suppressed
@@ -66,6 +68,7 @@ class Tracked:
     def __init__(self) -> None:
         self.closed = 0
         self.reads = 0
+        self.closing = asyncio.Event()
 
 
 def _next_value(state: Tracked, items: int, terminal: str) -> int:
@@ -102,22 +105,13 @@ class SyncIterator:
 
 
 class AsyncIterator:
-    def __init__(
-        self,
-        state: Tracked,
-        items: int,
-        terminal: str,
-        close: str,
-        *,
-        in_close: asyncio.Event | None = None,
-    ) -> None:
+    def __init__(self, state: Tracked, items: int, terminal: str, close: str) -> None:
         self.state, self.items, self.terminal, self.close_mode = (
             state,
             items,
             terminal,
             close,
         )
-        self.in_close = in_close
 
     def __aiter__(self) -> AsyncIterator:
         return self
@@ -130,8 +124,7 @@ class AsyncIterator:
 
     async def aclose(self) -> None:
         self.state.closed += 1
-        if self.in_close is not None:
-            self.in_close.set()
+        self.state.closing.set()
         if self.close_mode == "fail":
             raise ValueError(CLOSE_ERROR)
         if self.close_mode == "block":
@@ -417,17 +410,14 @@ async def test_external_cancel_during_aclose_propagates(
 ) -> None:
     """External cancellation during `aclose()` must propagate, not be swallowed."""
     state = Tracked()
-    in_close = asyncio.Event()
-    stream = ASYNC_BOUNDARIES[shape](
-        lambda: AsyncIterator(state, 1, terminal, "block", in_close=in_close)
-    )
+    stream = ASYNC_BOUNDARIES[shape](lambda: AsyncIterator(state, 1, terminal, "block"))
 
     async def consume() -> None:
         async for _ in stream:
             pass
 
     task = asyncio.create_task(consume())
-    await asyncio.wait_for(in_close.wait(), timeout=TIMEOUT)
+    await asyncio.wait_for(state.closing.wait(), timeout=TIMEOUT)
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -440,13 +430,12 @@ async def test_external_cancel_during_aclose_propagates(
 async def test_abandon_during_exhausted_aclose_returns_cleanly(shape: str) -> None:
     """Cancelling an iterator's `aclose()` during abandon isn't a cleanup failure."""
     state = Tracked()
-    in_close = asyncio.Event()
     stream = ASYNC_BOUNDARIES[shape](
-        lambda: AsyncIterator(state, 1, "exhaust", "block", in_close=in_close)
+        lambda: AsyncIterator(state, 1, "exhaust", "block")
     )
     iterator = stream.__aiter__()
     await asyncio.wait_for(anext(iterator), timeout=TIMEOUT)
-    await asyncio.wait_for(in_close.wait(), timeout=TIMEOUT)
+    await asyncio.wait_for(state.closing.wait(), timeout=TIMEOUT)
 
     await asyncio.wait_for(iterator.aclose(), timeout=TIMEOUT)
     assert state.closed == 1
