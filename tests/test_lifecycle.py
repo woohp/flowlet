@@ -102,13 +102,22 @@ class SyncIterator:
 
 
 class AsyncIterator:
-    def __init__(self, state: Tracked, items: int, terminal: str, close: str) -> None:
+    def __init__(
+        self,
+        state: Tracked,
+        items: int,
+        terminal: str,
+        close: str,
+        *,
+        in_close: asyncio.Event | None = None,
+    ) -> None:
         self.state, self.items, self.terminal, self.close_mode = (
             state,
             items,
             terminal,
             close,
         )
+        self.in_close = in_close
 
     def __aiter__(self) -> AsyncIterator:
         return self
@@ -121,8 +130,12 @@ class AsyncIterator:
 
     async def aclose(self) -> None:
         self.state.closed += 1
+        if self.in_close is not None:
+            self.in_close.set()
         if self.close_mode == "fail":
             raise ValueError(CLOSE_ERROR)
+        if self.close_mode == "block":
+            await asyncio.Event().wait()
 
 
 type Factory = Callable[[Tracked, int, str, str], Any]
@@ -373,3 +386,67 @@ async def test_stage_failure_outranks_a_failing_source_close(
     assert str(error) == FN_ERROR
     assert state.closed == 1
     assert values == []
+
+
+def _from_source(build: Callable[[Any], Any]) -> Callable[[Callable[[], Any]], Any]:
+    return lambda make: build(make())
+
+
+# Every source and expansion boundary, normalized to take an iterator factory.
+ASYNC_BOUNDARIES: dict[str, Callable[[Callable[[], Any]], Any]] = {
+    **{name: _from_source(build) for name, (build, _) in SOURCE_SHAPES.items()},
+    **{name: build for name, (build, _) in EXPANSION_SHAPES.items()},
+}
+
+# Boundaries where the owned iterator can exhaust and enter `aclose()` while
+# the consumer is paused on the first yielded value.
+EAGER_EXHAUST_BOUNDARIES = (
+    "map_c2",
+    "map_c2_ordered",
+    "flat_map_c2",
+    "flat_map_c2_ordered",
+    *EXPANSION_SHAPES,
+)
+
+
+@pytest.mark.parametrize("terminal", ["exhaust", "read_error"])
+@pytest.mark.parametrize("shape", list(ASYNC_BOUNDARIES))
+@pytest.mark.asyncio
+async def test_external_cancel_during_aclose_propagates(
+    shape: str, terminal: str
+) -> None:
+    """External cancellation during `aclose()` must propagate, not be swallowed."""
+    state = Tracked()
+    in_close = asyncio.Event()
+    stream = ASYNC_BOUNDARIES[shape](
+        lambda: AsyncIterator(state, 1, terminal, "block", in_close=in_close)
+    )
+
+    async def consume() -> None:
+        async for _ in stream:
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(in_close.wait(), timeout=TIMEOUT)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=TIMEOUT)
+    assert state.closed == 1
+
+
+@pytest.mark.parametrize("shape", EAGER_EXHAUST_BOUNDARIES)
+@pytest.mark.asyncio
+async def test_abandon_during_exhausted_aclose_returns_cleanly(shape: str) -> None:
+    """Cancelling an iterator's `aclose()` during abandon isn't a cleanup failure."""
+    state = Tracked()
+    in_close = asyncio.Event()
+    stream = ASYNC_BOUNDARIES[shape](
+        lambda: AsyncIterator(state, 1, "exhaust", "block", in_close=in_close)
+    )
+    iterator = stream.__aiter__()
+    await asyncio.wait_for(anext(iterator), timeout=TIMEOUT)
+    await asyncio.wait_for(in_close.wait(), timeout=TIMEOUT)
+
+    await asyncio.wait_for(iterator.aclose(), timeout=TIMEOUT)
+    assert state.closed == 1

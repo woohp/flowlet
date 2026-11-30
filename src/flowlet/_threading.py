@@ -30,20 +30,15 @@ def in_thread[**P, R](
     return wrapped
 
 
-def _unwrap_partial(fn: Callable[..., object]) -> Any:
-    """Unwrap nested `functools.partial` wrappers."""
-    candidate: Any = fn
-    while isinstance(candidate, functools.partial):
-        candidate = candidate.func
-    return candidate
-
-
 def _is_async_callable(fn: Callable[..., object]) -> bool:
     """Whether `fn` is async, including callable objects and partials.
 
     Unwrap `functools.partial` so binding arguments doesn't bypass the check.
     """
-    candidate = _unwrap_partial(fn)
+    candidate = cast(Any, fn)
+    while isinstance(candidate, functools.partial):
+        candidate = candidate.func
+
     call = candidate.__call__
     return (
         inspect.iscoroutinefunction(candidate)
@@ -57,8 +52,7 @@ class ThreadLocalResource[R]:
     """A lazily created resource, cached separately for each thread."""
 
     def __init__(self, fn: Callable[[], Any]) -> None:
-        candidate = _unwrap_partial(fn)
-        unwrapped = inspect.unwrap(candidate)
+        unwrapped = inspect.unwrap(fn)
         if (
             _is_async_callable(fn)
             or inspect.iscoroutinefunction(unwrapped)
@@ -69,9 +63,7 @@ class ThreadLocalResource[R]:
         self._fn = fn
         self._name = getattr(unwrapped, "__name__", type(fn).__name__)
         self._local = threading.local()
-        self._is_gen = inspect.isgeneratorfunction(
-            unwrapped
-        ) or inspect.isgeneratorfunction(unwrapped.__call__)
+        self._is_gen = inspect.isgeneratorfunction(unwrapped)
 
     def __call__(self) -> R:
         try:

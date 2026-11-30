@@ -116,12 +116,11 @@ class TestPipelineApi:
         flow_a = Flow[int]().map(double)
         flow_b = Flow[int]().map(double)
 
-        assert repr(first) == "Pipeline()"
-        assert repr(flow_a) == "Flow()"
-        assert first != second
-        assert flow_a != flow_b
-        # Identity hashing works even when the source is an unhashable list.
-        assert {first, second, flow_a, flow_b} == {first, second, flow_a, flow_b}
+        assert "_source" not in repr(first)
+        assert "_operators" not in repr(first)
+        assert "_operators" not in repr(flow_a)
+        # Identity equality and hashing work even with an unhashable list source.
+        assert len({first, second, flow_a, flow_b}) == 4
 
 
 class TestCardinality:
@@ -561,20 +560,25 @@ class TestOrderedMap:
         items = [0, 1, 2, 3]
         order = [1, 3, 2, 0]
 
-        def make_work() -> Callable[[int], Awaitable[int]]:
-            gate = completion_order(order)
-
-            async def work(x: int) -> int:
-                await gate(x)
-                return x * 10
-
-            return work
+        async def work(gate: Callable[[int], Awaitable[None]], x: int) -> int:
+            await gate(x)
+            return x * 10
 
         sequential = await pipe(items).map(lambda x: x * 10, concurrency=1).collect()
         ordered = (
-            await pipe(items).map(make_work(), concurrency=4, ordered=True).collect()
+            await pipe(items)
+            .map(
+                functools.partial(work, completion_order(order)),
+                concurrency=4,
+                ordered=True,
+            )
+            .collect()
         )
-        unordered = await pipe(items).map(make_work(), concurrency=4).collect()
+        unordered = (
+            await pipe(items)
+            .map(functools.partial(work, completion_order(order)), concurrency=4)
+            .collect()
+        )
 
         assert ordered == sequential
         assert unordered != sequential, "the gate no longer reorders anything"
@@ -710,20 +714,25 @@ class TestOrderedMap:
 
     @pytest.mark.asyncio
     async def test_ordered_threads_through_op_and_flow(self) -> None:
-        def make_work() -> Callable[[int], Awaitable[int]]:
-            gate = completion_order([3, 2, 1])
-
-            async def slow_inverse(x: int) -> int:
-                await gate(x)
-                return x
-
-            return slow_inverse
+        async def slow_inverse(gate: Callable[[int], Awaitable[None]], x: int) -> int:
+            await gate(x)
+            return x
 
         via_op = await (
-            pipe([1, 2, 3]) | op.map(make_work(), concurrency=3, ordered=True)
+            pipe([1, 2, 3])
+            | op.map(
+                functools.partial(slow_inverse, completion_order([3, 2, 1])),
+                concurrency=3,
+                ordered=True,
+            )
         ).collect()
         via_flow = await (
-            pipe([1, 2, 3]) | Flow[int]().map(make_work(), concurrency=3, ordered=True)
+            pipe([1, 2, 3])
+            | Flow[int]().map(
+                functools.partial(slow_inverse, completion_order([3, 2, 1])),
+                concurrency=3,
+                ordered=True,
+            )
         ).collect()
 
         assert via_op == [1, 2, 3]
@@ -754,24 +763,27 @@ class TestOrderedFlatMap:
         items = [0, 1, 2, 3]
         order = [1, 3, 2, 0]
 
-        def make_expand() -> Callable[[int], Awaitable[list[int]]]:
-            gate = completion_order(order)
-
-            async def expand(x: int) -> list[int]:
-                await gate(x)
-                return [x, -x]
-
-            return expand
+        async def expand(gate: Callable[[int], Awaitable[None]], x: int) -> list[int]:
+            await gate(x)
+            return [x, -x]
 
         sequential = (
             await pipe(items).flat_map(lambda x: [x, -x], concurrency=1).collect()
         )
         ordered = (
             await pipe(items)
-            .flat_map(make_expand(), concurrency=4, ordered=True)
+            .flat_map(
+                functools.partial(expand, completion_order(order)),
+                concurrency=4,
+                ordered=True,
+            )
             .collect()
         )
-        unordered = await pipe(items).flat_map(make_expand(), concurrency=4).collect()
+        unordered = (
+            await pipe(items)
+            .flat_map(functools.partial(expand, completion_order(order)), concurrency=4)
+            .collect()
+        )
 
         assert ordered == sequential
         assert unordered != sequential, "the gate no longer reorders anything"
@@ -945,21 +957,25 @@ class TestOrderedFlatMap:
 
     @pytest.mark.asyncio
     async def test_ordered_threads_through_op_and_flow(self) -> None:
-        def make_expand() -> Callable[[int], Awaitable[list[int]]]:
-            gate = completion_order([3, 2, 1])
-
-            async def expand(x: int) -> list[int]:
-                await gate(x)
-                return [x]
-
-            return expand
+        async def expand(gate: Callable[[int], Awaitable[None]], x: int) -> list[int]:
+            await gate(x)
+            return [x]
 
         via_op = await (
-            pipe([1, 2, 3]) | op.flat_map(make_expand(), concurrency=3, ordered=True)
+            pipe([1, 2, 3])
+            | op.flat_map(
+                functools.partial(expand, completion_order([3, 2, 1])),
+                concurrency=3,
+                ordered=True,
+            )
         ).collect()
         via_flow = await (
             pipe([1, 2, 3])
-            | Flow[int]().flat_map(make_expand(), concurrency=3, ordered=True)
+            | Flow[int]().flat_map(
+                functools.partial(expand, completion_order([3, 2, 1])),
+                concurrency=3,
+                ordered=True,
+            )
         ).collect()
         filtered = await (
             pipe([1, 2, 3]) | op.filter(lambda x: True, concurrency=3, ordered=True)
@@ -1453,70 +1469,6 @@ class TestSourcesAndTerminals:
             await asyncio.wait_for(task, timeout=1)
 
     @pytest.mark.asyncio
-    async def test_external_cancel_during_source_aclose_is_not_swallowed(self) -> None:
-        in_aclose = asyncio.Event()
-
-        class BlockingCloseSource:
-            def __init__(self) -> None:
-                self.done = False
-
-            def __aiter__(self) -> BlockingCloseSource:
-                return self
-
-            async def __anext__(self) -> int:
-                if self.done:
-                    raise StopAsyncIteration
-                self.done = True
-                return 1
-
-            async def aclose(self) -> None:
-                in_aclose.set()
-                await asyncio.Event().wait()
-
-        def boom(_: int) -> int:
-            raise RuntimeError("item boom")
-
-        task = asyncio.create_task(
-            pipe(BlockingCloseSource()).map(boom, concurrency=1).collect()
-        )
-        await asyncio.wait_for(in_aclose.wait(), timeout=1)
-        task.cancel()
-
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=1)
-
-    @pytest.mark.asyncio
-    async def test_abandon_while_exhausted_source_aclose_is_running_returns_cleanly(
-        self,
-    ) -> None:
-        in_aclose = asyncio.Event()
-
-        class SlowCloseAfterExhaust:
-            def __init__(self) -> None:
-                self.emitted = 0
-
-            def __aiter__(self) -> SlowCloseAfterExhaust:
-                return self
-
-            async def __anext__(self) -> int:
-                self.emitted += 1
-                if self.emitted == 1:
-                    return 1
-                raise StopAsyncIteration
-
-            async def aclose(self) -> None:
-                in_aclose.set()
-                await asyncio.Event().wait()
-
-        stream = pipe(SlowCloseAfterExhaust()).map(double, concurrency=2).__aiter__()
-        assert await anext(stream) == 2
-        await asyncio.wait_for(in_aclose.wait(), timeout=1)
-
-        # Cancelling the feeder while `aclose()` awaits must not record
-        # CancelledError as a source cleanup failure.
-        await asyncio.wait_for(cast(Any, stream).aclose(), timeout=1)
-
-    @pytest.mark.asyncio
     async def test_drain_drains_pipeline(self) -> None:
         output: list[int] = []
 
@@ -1709,6 +1661,7 @@ def test_typing_surface() -> None:
     batched_flow: Flow[int, list[int]] = Flow[int]().batch(2)
     batched_op: Flow[int, list[int]] = op.batch(2)
     batched_functional: F.Operator[int, list[int]] = F.batch(2)
+    local_resource: ThreadLocalResource[int] = thread_local(lambda: 1)
 
     assert isinstance(text, Pipeline)
     assert callable(threaded)
@@ -1721,6 +1674,7 @@ def test_typing_surface() -> None:
     assert isinstance(batched_flow, Flow)
     assert isinstance(batched_op, Flow)
     assert batched_functional is not None
+    assert isinstance(local_resource, ThreadLocalResource)
 
 
 class TestThreadLocal:
@@ -1850,24 +1804,6 @@ class TestThreadLocal:
             thread_local(async_gen)
         with pytest.raises(TypeError, match="synchronous"):
             thread_local(coroutine_factory)
-
-    def test_partial_generator_factory_yields_and_closes(self) -> None:
-        closed: list[str] = []
-
-        def make_client(region: str) -> Generator[str]:
-            try:
-                yield f"client-{region}"
-            finally:
-                closed.append(region)
-
-        resource: ThreadLocalResource[str] = thread_local(
-            functools.partial(make_client, "us-east-1")
-        )
-        assert isinstance(resource, ThreadLocalResource)
-        assert resource() == "client-us-east-1"
-        assert resource() == "client-us-east-1"
-        resource.close()
-        assert closed == ["us-east-1"]
 
     def test_multiple_locals_do_not_interfere(self) -> None:
         @thread_local

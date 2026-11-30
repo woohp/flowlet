@@ -876,9 +876,9 @@ def _is_cancelling() -> bool:
 
     Producers distinguish task cancellation from an error raised by their input.
     During teardown, the driver has stopped reading, so publishing a failure
-    isn't enough: the task must also re-raise it.
-
-    This governs task exceptions; `_may_surface` handles cleanup precedence.
+    isn't enough: the task must also re-raise it. Async owners also use this to
+    re-raise an external cancellation arriving during `aclose()`, rather than
+    treating it as a cleanup failure governed by `_may_surface`.
     """
     task = asyncio.current_task()
     return task is not None and bool(task.cancelling())
