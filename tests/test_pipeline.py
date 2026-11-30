@@ -86,6 +86,19 @@ class TestPipelineApi:
         assert await pipeline.collect() == [2, 4, 6]
         assert await pipeline.collect() == [2, 4, 6]
 
+    def test_flow_and_pipeline_repr_and_identity(self) -> None:
+        first = pipe([1, 2, 3]).map(double)
+        second = pipe([1, 2, 3]).map(double)
+        flow_a = Flow[int]().map(double)
+        flow_b = Flow[int]().map(double)
+
+        assert repr(first) == "Pipeline()"
+        assert repr(flow_a) == "Flow()"
+        assert first != second
+        assert flow_a != flow_b
+        # Identity hashing works even when the source is an unhashable list.
+        assert {first, second, flow_a, flow_b} == {first, second, flow_a, flow_b}
+
 
 class TestCardinality:
     @pytest.mark.asyncio

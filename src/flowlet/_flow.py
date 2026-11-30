@@ -1,19 +1,19 @@
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, overload
 
 import flowlet.functional as functional
 from flowlet.functional import Expander, Operator, Predicate, Source
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Flow[T, U = T]:
     """A reusable pipeline fragment that has no source yet.
 
     Apply it with `pipe(source).through(flow)`, or chain flows with `|`.
     """
 
-    _operators: tuple[Operator[Any, Any], ...] = ()
+    _operators: tuple[Operator[Any, Any], ...] = field(default=(), repr=False)
 
     @overload
     def map[V](
@@ -109,7 +109,7 @@ class Flow[T, U = T]:
         return Flow((operator,))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Pipeline[T]:
     """A lazy async pipeline bound to a source.
 
@@ -117,8 +117,8 @@ class Pipeline[T]:
     or consume it with `collect()` or `drain()`.
     """
 
-    _source: Source[Any]
-    _operators: tuple[Operator[Any, Any], ...] = ()
+    _source: Source[Any] = field(repr=False)
+    _operators: tuple[Operator[Any, Any], ...] = field(default=(), repr=False)
 
     @overload
     def map[U](
