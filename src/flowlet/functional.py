@@ -217,6 +217,10 @@ class _OwnedAsync[T]:
             try:
                 await _aclose(self._iterator)
             except BaseException as close_error:
+                # An external cancellation arriving during `aclose()` is not a
+                # cleanup failure; propagate it instead of suppressing or recording it.
+                if isinstance(close_error, asyncio.CancelledError) and _is_cancelling():
+                    raise
                 self._failures.report(close_error, _may_surface(error), self._seq)
         return False
 
@@ -287,6 +291,9 @@ class _OwnedSource[T]:
             elif self._sync_iterator is not None:
                 _close(self._sync_iterator)
         except BaseException as close_error:
+            # Propagate external cancellation during `aclose()`; see `_OwnedAsync`.
+            if isinstance(close_error, asyncio.CancelledError) and _is_cancelling():
+                raise
             # A source is the whole input, not a position in it.
             self._failures.report(close_error, _may_surface(error), _UNPOSITIONED)
         return False
@@ -861,6 +868,10 @@ class _Stage:
         try:
             # Feeder first, so its teardown failure takes precedence.
             await _cancel_tasks([self._feeder, *self._tasks])
+        except asyncio.CancelledError:
+            # `_cancel_tasks` ignores child cancellations, so a CancelledError
+            # here means this driver's own task was cancelled during teardown.
+            raise
         except BaseException as exc:
             failure = exc
 

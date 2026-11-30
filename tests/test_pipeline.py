@@ -1285,6 +1285,107 @@ class TestSourcesAndTerminals:
             await asyncio.wait_for(cast(Any, stream).aclose(), timeout=1)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "build",
+        [
+            pytest.param(lambda work: pipe([0, 1]).map(work, concurrency=2), id="map"),
+            pytest.param(
+                lambda work: pipe([0, 1]).flat_map(work, concurrency=2), id="flat_map"
+            ),
+        ],
+    )
+    async def test_external_cancel_during_stage_teardown_is_not_swallowed(
+        self, build: Any
+    ) -> None:
+        # Item 1 fails and triggers teardown while item 0 blocks in cleanup.
+        # Cancelling the consumer task during teardown must propagate CancelledError,
+        # not swallow it under item 1's error.
+        worker_started = asyncio.Event()
+        in_cleanup = asyncio.Event()
+
+        async def work(x: int) -> list[int]:
+            if x == 0:
+                worker_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    in_cleanup.set()
+                    await asyncio.Event().wait()
+            await worker_started.wait()
+            raise RuntimeError("item boom")
+
+        task = asyncio.create_task(build(work).collect())
+        await asyncio.wait_for(in_cleanup.wait(), timeout=1)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_external_cancel_during_source_aclose_is_not_swallowed(self) -> None:
+        in_aclose = asyncio.Event()
+
+        class BlockingCloseSource:
+            def __init__(self) -> None:
+                self.done = False
+
+            def __aiter__(self) -> BlockingCloseSource:
+                return self
+
+            async def __anext__(self) -> int:
+                if self.done:
+                    raise StopAsyncIteration
+                self.done = True
+                return 1
+
+            async def aclose(self) -> None:
+                in_aclose.set()
+                await asyncio.Event().wait()
+
+        def boom(_: int) -> int:
+            raise RuntimeError("item boom")
+
+        task = asyncio.create_task(
+            pipe(BlockingCloseSource()).map(boom, concurrency=1).collect()
+        )
+        await asyncio.wait_for(in_aclose.wait(), timeout=1)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_abandon_while_exhausted_source_aclose_is_running_returns_cleanly(
+        self,
+    ) -> None:
+        in_aclose = asyncio.Event()
+
+        class SlowCloseAfterExhaust:
+            def __init__(self) -> None:
+                self.emitted = 0
+
+            def __aiter__(self) -> SlowCloseAfterExhaust:
+                return self
+
+            async def __anext__(self) -> int:
+                self.emitted += 1
+                if self.emitted == 1:
+                    return 1
+                raise StopAsyncIteration
+
+            async def aclose(self) -> None:
+                in_aclose.set()
+                await asyncio.Event().wait()
+
+        stream = pipe(SlowCloseAfterExhaust()).map(double, concurrency=2).__aiter__()
+        assert await anext(stream) == 2
+        await asyncio.wait_for(in_aclose.wait(), timeout=1)
+
+        # Cancelling the feeder while `aclose()` awaits must not record
+        # CancelledError as a source cleanup failure.
+        await asyncio.wait_for(cast(Any, stream).aclose(), timeout=1)
+
+    @pytest.mark.asyncio
     async def test_drain_drains_pipeline(self) -> None:
         output: list[int] = []
 
