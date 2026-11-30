@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Generator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import aclosing
 from typing import Any, cast
 
 import pytest
@@ -1283,6 +1284,30 @@ class TestSourcesAndTerminals:
         # for teardown, not just published to the now-unread queue.
         with pytest.raises(ValueError, match="cleanup boom"):
             await asyncio.wait_for(cast(Any, stream).aclose(), timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_aclosing_stops_early_and_cancels_in_flight_work(self) -> None:
+        running: set[int] = set()
+
+        async def work(x: int) -> int:
+            if x == 0:
+                return x
+            running.add(x)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                running.discard(x)
+            return x
+
+        seen: list[int] = []
+        async with aclosing(aiter(pipe(range(20)).map(work, concurrency=4))) as stream:
+            async for item in stream:
+                seen.append(item)
+                await settle()
+                break
+
+        assert seen == [0]
+        assert not running, "aclosing exited while workers were still running"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, overload
 
@@ -92,7 +92,7 @@ class Flow[T, U = T]:
         """Group items into lists of up to `size`."""
         return self | Flow._from_operator(functional.batch(size))
 
-    def apply(self, source: Source[T]) -> AsyncIterator[U]:
+    def apply(self, source: Source[T]) -> AsyncGenerator[U]:
         """Run this flow over `source`."""
         return functional.chain(*self._operators)(source)
 
@@ -197,7 +197,7 @@ class Pipeline[T]:
         """Group items into lists of up to `size`."""
         return self | Flow._from_operator(functional.batch(size))
 
-    def __aiter__(self) -> AsyncIterator[T]:
+    def __aiter__(self) -> AsyncGenerator[T]:
         """Iterate over the results."""
         return functional.chain(*self._operators)(self._source)
 

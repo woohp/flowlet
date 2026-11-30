@@ -137,16 +137,21 @@ async for link in pipe(events).map(parse).filter(is_interesting):
     await handle(link)
 ```
 
-To stop early, just break out of the loop:
+To stop early, wrap the iterator in `contextlib.aclosing`:
 
 ```python
+from contextlib import aclosing
+
 items = []
 
-async for item in pipe(events).map(parse):
-    items.append(item)
-    if len(items) == 100:
-        break
+async with aclosing(aiter(pipe(events).map(parse))) as stream:
+    async for item in stream:
+        items.append(item)
+        if len(items) == 100:
+            break
 ```
+
+A bare `break` out of `async for` doesn't close the iterator immediately; Python defers cleanup until garbage collection, so pending tasks may still be running after the loop and cleanup errors won't reach you. `aclosing` closes the pipeline deterministically when the block exits.
 
 ### Drain for side effects
 

@@ -2,6 +2,7 @@ import asyncio
 import enum
 import inspect
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
     Awaitable,
@@ -21,9 +22,9 @@ type Predicate[T] = Callable[[T], bool | Awaitable[bool]]
 
 
 class Operator[T, U](Protocol):
-    """A reusable stream transform from a source of `T` to an async iterator of `U`."""
+    """A reusable stream transform from a source of `T` to an async generator of `U`."""
 
-    def __call__(self, source: Source[T], /) -> AsyncIterator[U]: ...
+    def __call__(self, source: Source[T], /) -> AsyncGenerator[U]: ...
 
 
 @dataclass(frozen=True)
@@ -300,7 +301,7 @@ class _OwnedSource[T]:
         return False
 
 
-async def to_async_iter[T](source: Source[T]) -> AsyncIterator[T]:
+async def to_async_iter[T](source: Source[T]) -> AsyncGenerator[T]:
     """Iterate any iterable or async iterable as an async iterator.
 
     Closing this iterator closes the source too; otherwise the source's cleanup
@@ -355,7 +356,7 @@ def map[T, U](  # noqa: A001
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
 
-    def apply(source: Source[T]) -> AsyncIterator[U]:
+    def apply(source: Source[T]) -> AsyncGenerator[U]:
         # Return the driver itself; don't re-yield from it. `async for` doesn't
         # close its iterator when GeneratorExit passes through, so a wrapper
         # would swallow the close and leave the driver's cleanup (cancelling
@@ -392,7 +393,7 @@ def flat_map[T, U](
     if buffer < 1:
         raise ValueError("buffer must be >= 1")
 
-    def apply(source: Source[T]) -> AsyncIterator[U]:
+    def apply(source: Source[T]) -> AsyncGenerator[U]:
         # Returned directly, not re-yielded: see the note in `map`.
         return _flat_map(source, fn, concurrency, buffer, ordered)
 
@@ -424,7 +425,7 @@ def batch[T](size: int) -> Operator[T, list[T]]:
     if size < 1:
         raise ValueError("size must be >= 1")
 
-    async def apply(source: Source[T]) -> AsyncIterator[list[T]]:
+    async def apply(source: Source[T]) -> AsyncGenerator[list[T]]:
         chunk: list[T] = []
         # Own the wrapper to keep sync/async branching in `to_async_iter`,
         # without adding another adapter.
@@ -480,14 +481,14 @@ def chain(*operators: Operator[Any, Any]) -> Operator[Any, Any]:
     With no operators, it's the identity.
     """
 
-    def apply(source: Source[Any]) -> AsyncIterator[Any]:
+    def apply(source: Source[Any]) -> AsyncGenerator[Any]:
         if not operators:
             return to_async_iter(source)
 
         current: Source[Any] = source
         for operator in operators:
             current = operator(current)
-        return cast(AsyncIterator[Any], current)
+        return cast(AsyncGenerator[Any], current)
 
     return apply
 
@@ -508,7 +509,7 @@ async def _map[T, U](
     fn: Callable[[T], U] | Callable[[T], Awaitable[U]],
     concurrency: int,
     ordered: bool,
-) -> AsyncIterator[U]:
+) -> AsyncGenerator[U]:
     """The `map` driver: lazy, with a bound on in-flight calls.
 
     At `concurrency=1`, it runs sequentially without scheduling tasks.
@@ -585,7 +586,7 @@ async def _map[T, U](
 
 async def _flat_map[T, U](
     source: Source[T], fn: Expander[T, U], concurrency: int, buffer: int, ordered: bool
-) -> AsyncIterator[U]:
+) -> AsyncGenerator[U]:
     """The `flat_map` driver: bounded concurrent expansions.
 
     As in `_map`, a feeder owns the source and starts one expansion task per
